@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bussen in Brabant</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+html,body,#map{height:100%;margin:0}
+body{font-family:system-ui,sans-serif}
+#bar{position:absolute;z-index:1000;top:10px;left:50px;right:10px;max-width:440px;background:#fffe;border-radius:10px;
+ padding:8px 12px;box-shadow:0 2px 10px #0004;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#bar input{flex:1;min-width:90px;padding:6px 8px;border:1px solid #ccc;border-radius:6px;font-size:15px}
+#st{font-size:13px;color:#444;flex-basis:100%}
+#st.err{color:#b00020}
+.bus{background:#0b5fff;color:#fff;font:700 12px/20px system-ui;border-radius:11px;min-width:22px;height:22px;text-align:center;
+ padding:0 5px;box-sizing:border-box;border:2px solid #fff;box-shadow:0 1px 4px #0006;position:relative;white-space:nowrap}
+.bus i{position:absolute;left:50%;top:-9px;width:0;height:0;margin-left:-5px;border:5px solid transparent;
+ border-bottom:8px solid #0b5fff;border-top:0;transform-origin:50% 20px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar"><b>Bussen Brabant</b><input id="q" placeholder="Filter op lijn of route-id"><span id="st">laden...</span></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+/* ---------- instellingen ---------- */
+// Voertuigposities (GTFS-RT, open data NDOV/openOV). Overschrijfbaar met ?feed=https://...
+const FEED_URL = new URLSearchParams(location.search).get('feed') || 'https://gtfs.openov.nl/gtfs-rt/vehiclePositions.pb';
+// Optioneel: route_id -> lijnnummer, zie make_routes.py (bestand routes.json naast deze pagina)
+const ROUTES_URL = 'routes.json';
+const POLL = 10000;
+const BBOX = {s: 51.25, n: 51.85, w: 4.18, e: 6.07}; // ruwe omlijning Noord-Brabant
+
+/* ---------- minimale protobuf-decoder voor GTFS-RT VehiclePositions ---------- */
+// DECODER-START
+function decodeFeed(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const td = new TextDecoder();
+  function varint(s) { // geeft [waarde, nieuwe positie]; waarden < 2^53 volstaan hier
+    let r = 0, m = 1, b;
+    do { b = u8[s.p++]; r += (b & 0x7f) * m; m *= 128; } while (b & 0x80);
+    return r;
+  }
+  function fields(start, end, cb) {
+    const s = {p: start};
+    while (s.p < end) {
+      const key = varint(s), f = Math.floor(key / 8), wt = key % 8;
+      if (wt === 0) cb(f, wt, varint(s));
+      else if (wt === 1) { cb(f, wt, s.p); s.p += 8; }
+      else if (wt === 5) { cb(f, wt, s.p); s.p += 4; }
+      else if (wt === 2) { const len = varint(s); cb(f, wt, [s.p, s.p + len]); s.p += len; }
+      else throw new Error('wire type ' + wt);
+    }
+  }
+  const str = ([a, b]) => td.decode(u8.subarray(a, b));
+  const out = [];
+  fields(0, u8.length, (f, wt, v) => {
+    if (f !== 2 || wt !== 2) return;                       // FeedMessage.entity
+    let veh = null, eid = '';
+    fields(v[0], v[1], (f2, w2, v2) => {
+      if (f2 === 1) eid = str(v2);                         // FeedEntity.id
+      if (f2 === 4 && w2 === 2) veh = v2;                  // FeedEntity.vehicle
+    });
+    if (!veh) return;
+    const d = {id: eid, lat: null, lon: null, bearing: null, route: '', trip: '', ts: 0, vid: '', label: ''};
+    fields(veh[0], veh[1], (f3, w3, v3) => {
+      if (f3 === 1) fields(v3[0], v3[1], (a, w, x) => {   // trip
+        if (a === 1) d.trip = str(x); if (a === 5) d.route = str(x); });
+      else if (f3 === 2) fields(v3[0], v3[1], (a, w, x) => { // position
+        if (a === 1) d.lat = dv.getFloat32(x, true);
+        if (a === 2) d.lon = dv.getFloat32(x, true);
+        if (a === 3) d.bearing = dv.getFloat32(x, true); });
+      else if (f3 === 5 && w3 === 0) d.ts = v3;            // timestamp
+      else if (f3 === 8) fields(v3[0], v3[1], (a, w, x) => { // vehicle descriptor
+        if (a === 1) d.vid = str(x); if (a === 2) d.label = str(x); });
+    });
+    if (d.lat != null && d.lon != null) out.push(d);
+  });
+  return out;
+}
+// DECODER-END
+
+/* ---------- kaart ---------- */
+const map = L.map('map').setView([51.69, 5.14], 10); // Drunen
+L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
+  {maxZoom: 19, attribution: '&copy; OpenStreetMap, &copy; CARTO | data: NDOV/openOV'}).addTo(map);
+
+const $ = id => document.getElementById(id);
+const buses = new Map();
+let routes = {}, filter = '';
+$('q').addEventListener('input', e => { filter = e.target.value.trim().toLowerCase(); applyFilter(); });
+
+const lineOf = d => routes[d.route] || d.route.replace(/^.*[:_-]/, '') || '?';
+function icon(d) {
+  const rot = d.bearing == null ? 'display:none' : 'transform:rotate(' + d.bearing + 'deg)';
+  return L.divIcon({className: '', iconSize: null, html: '<div class="bus"><i style="' + rot + '"></i>' + lineOf(d) + '</div>'});
+}
+function popup(d) {
+  const age = d.ts ? Math.max(0, Math.round(Date.now() / 1000 - d.ts)) + ' s geleden' : '';
+  return '<b>Lijn ' + lineOf(d) + '</b><br><small>route ' + d.route + '<br>' + age + '</small>';
+}
+function applyFilter() {
+  let n = 0;
+  buses.forEach(b => {
+    const l = String(lineOf(b.data)).toLowerCase();
+    const show = !filter || l.startsWith(filter) || b.data.route.toLowerCase().includes(filter);
+    if (show) { if (!map.hasLayer(b.m)) b.m.addTo(map); n++; }
+    else if (map.hasLayer(b.m)) map.removeLayer(b.m);
+  });
+  return n;
+}
+function status(t, err) { const s = $('st'); s.textContent = t; s.className = err ? 'err' : ''; }
+
+async function poll() {
+  let list;
+  try {
+    const r = await fetch(FEED_URL, {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    list = decodeFeed(await r.arrayBuffer());
+  } catch (e) {
+    status('Ophalen mislukt (' + e.message + '). Blokkeert de bron CORS? Gebruik ?feed=<jouw proxy-url>.', true);
+    return;
+  }
+  const now = performance.now(), seen = new Set();
+  for (const d of list) {
+    if (d.lat < BBOX.s || d.lat > BBOX.n || d.lon < BBOX.w || d.lon > BBOX.e) continue;
+    const id = d.vid || d.id;
+    seen.add(id);
+    let b = buses.get(id);
+    if (!b) {
+      b = {from: [d.lat, d.lon], to: [d.lat, d.lon], t0: now, dur: 1, data: d};
+      b.m = L.marker([d.lat, d.lon], {icon: icon(d)}).bindPopup(() => popup(b.data));
+      buses.set(id, b);
+    } else {
+      const p = b.m.getLatLng();
+      b.from = [p.lat, p.lng]; b.to = [d.lat, d.lon]; b.t0 = now; b.dur = POLL;
+      if (lineOf(b.data) !== lineOf(d) || b.data.bearing !== d.bearing) b.m.setIcon(icon(d));
+      b.data = d;
+    }
+  }
+  buses.forEach((b, id) => { if (!seen.has(id)) { map.removeLayer(b.m); buses.delete(id); } });
+  const n = applyFilter();
+  status(n + ' bussen in beeld' + (Object.keys(routes).length ? '' : ' (zonder lijnnummers, zie routes.json)'));
+}
+function frame() {
+  const now = performance.now();
+  buses.forEach(b => {
+    const t = Math.min(1, (now - b.t0) / b.dur);
+    b.m.setLatLng([b.from[0] + (b.to[0] - b.from[0]) * t, b.from[1] + (b.to[1] - b.from[1]) * t]);
+  });
+  requestAnimationFrame(frame);
+}
+fetch(ROUTES_URL).then(r => r.ok ? r.json() : {}).catch(() => ({})).then(j => { routes = j; poll(); });
+setInterval(poll, POLL);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
